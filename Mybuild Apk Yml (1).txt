@@ -1,0 +1,893 @@
+name: Build Android Debug APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Arrange Android folders & upgrade Male/Female DSP
+        run: |
+          mkdir -p app/src/main/java/com/example/incallvoicechanger/audio
+          mkdir -p app/src/main/java/com/example/incallvoicechanger/service
+          mkdir -p app/src/main/res/values
+          mkdir -p gradle/wrapper
+
+          [ -f AndroidManifest.xml ] && mv AndroidManifest.xml app/src/main/ || true
+          [ -f MainActivity.kt ] && mv MainActivity.kt app/src/main/java/com/example/incallvoicechanger/ || true
+          [ -f VoiceChangerEngine.kt ] && mv VoiceChangerEngine.kt app/src/main/java/com/example/incallvoicechanger/audio/ || true
+          [ -f VoicePreset.kt ] && mv VoicePreset.kt app/src/main/java/com/example/incallvoicechanger/audio/ || true
+          [ -f VoiceProcessor.kt ] && mv VoiceProcessor.kt app/src/main/java/com/example/incallvoicechanger/audio/ || true
+          [ -f VoiceChangerService.kt ] && mv VoiceChangerService.kt app/src/main/java/com/example/incallvoicechanger/service/ || true
+          [ -f strings.xml ] && mv strings.xml app/src/main/res/values/ || true
+          [ -f themes.xml ] && mv themes.xml app/src/main/res/values/ || true
+          [ -f proguard-rules.pro ] && mv proguard-rules.pro app/ || true
+          [ -f gradle-wrapper.properties ] && mv gradle-wrapper.properties gradle/wrapper/ || true
+
+          cat << 'EOF' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+
+          android {
+              namespace = "com.example.incallvoicechanger"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.incallvoicechanger"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 2
+                  versionName = "2.0.0"
+
+                  vectorDrawables {
+                      useSupportLibrary = true
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      proguardFiles(
+                          getDefaultProguardFile("proguard-android-optimize.txt"),
+                          "proguard-rules.pro"
+                      )
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+              buildFeatures {
+                  compose = true
+              }
+          }
+
+          dependencies {
+              val composeBom = platform("androidx.compose:compose-bom:2024.09.02")
+              implementation(composeBom)
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
+              implementation("androidx.activity:activity-compose:1.9.2")
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.ui:ui-graphics")
+              implementation("androidx.compose.ui:ui-tooling-preview")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.material:material-icons-extended")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/incallvoicechanger/audio/VoicePreset.kt
+          package com.example.incallvoicechanger.audio
+
+          enum class VoicePreset(
+              val label: String,
+              val subtitle: String,
+              val defaultPitch: Float,
+              val defaultFormant: Float, // -1f (deep chest) .. +1f (bright vocal tract)
+              val defaultEcho: Float,
+              val robotModFreqHz: Float = 0f,
+              val radioFilter: Boolean = false
+          ) {
+              MALE_TO_FEMALE(
+                  label = "Male → Female",
+                  subtitle = "Higher pitch + brighter tone",
+                  defaultPitch = 1.38f,
+                  defaultFormant = 0.65f,
+                  defaultEcho = 0.0f
+              ),
+              FEMALE_TO_MALE(
+                  label = "Female → Male",
+                  subtitle = "Lower pitch + chest warmth",
+                  defaultPitch = 0.74f,
+                  defaultFormant = -0.65f,
+                  defaultEcho = 0.0f
+              ),
+              SOFT_FEMALE(
+                  label = "Soft Female",
+                  subtitle = "Gentle natural lift",
+                  defaultPitch = 1.22f,
+                  defaultFormant = 0.40f,
+                  defaultEcho = 0.0f
+              ),
+              DEEP_MALE(
+                  label = "Deep Male",
+                  subtitle = "Strong baritone voice",
+                  defaultPitch = 0.66f,
+                  defaultFormant = -0.80f,
+                  defaultEcho = 0.04f
+              ),
+              NORMAL(
+                  label = "Normal",
+                  subtitle = "Clean passthrough",
+                  defaultPitch = 1.0f,
+                  defaultFormant = 0.0f,
+                  defaultEcho = 0.0f
+              ),
+              ROBOT(
+                  label = "Robot",
+                  subtitle = "Metallic ring modulation",
+                  defaultPitch = 0.92f,
+                  defaultFormant = 0.1f,
+                  defaultEcho = 0.10f,
+                  robotModFreqHz = 55f
+              ),
+              ECHO(
+                  label = "Echo",
+                  subtitle = "Spacious delay tail",
+                  defaultPitch = 0.98f,
+                  defaultFormant = 0.0f,
+                  defaultEcho = 0.46f
+              ),
+              RADIO(
+                  label = "Radio",
+                  subtitle = "Walkie-talkie bandpass",
+                  defaultPitch = 1.0f,
+                  defaultFormant = 0.25f,
+                  defaultEcho = 0.06f,
+                  radioFilter = true
+              )
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/incallvoicechanger/audio/VoiceProcessor.kt
+          package com.example.incallvoicechanger.audio
+
+          import kotlin.math.PI
+          import kotlin.math.abs
+          import kotlin.math.cos
+          import kotlin.math.pow
+          import kotlin.math.sin
+          import kotlin.math.sqrt
+          import kotlin.math.tanh
+
+          /**
+           * Real-time PCM16 DSP processor with pitch shifting + biquad formant/tone shaping.
+           * Safe to call directly inside either local loopback or a VoIP/WebRTC audio capture hook.
+           */
+          class VoiceProcessor(private val sampleRate: Int) {
+
+              @Volatile var preset: VoicePreset = VoicePreset.NORMAL
+              @Volatile var pitchFactor: Float = 1.0f   // 0.5f .. 2.0f
+              @Volatile var formantShift: Float = 0.0f  // -1.0f .. +1.0f
+              @Volatile var echoMix: Float = 0.0f       // 0.0f .. 0.75f
+
+              private val pitchBufSize = (sampleRate * 0.07f).toInt().coerceAtLeast(1024)
+              private val pitchBuffer = FloatArray(pitchBufSize)
+              private var writePos = 0
+              private var readPhase = 0f
+
+              private val delaySize = (sampleRate * 0.18f).toInt().coerceAtLeast(1024)
+              private val delayBuffer = FloatArray(delaySize)
+              private var delayIdx = 0
+
+              private var modPhase = 0.0
+              private var hpPrevIn = 0f
+              private var hpPrevOut = 0f
+              private var lpPrevOut = 0f
+
+              // 2-band biquad formant/timbre shaping (low chest + vocal presence)
+              private val lowShelf = Biquad()
+              private val presencePeak = Biquad()
+              private var lastFormant = Float.NaN
+
+              fun processInPlace(samples: ShortArray, count: Int): Float {
+                  if (count <= 0) return 0f
+
+                  val activePreset = preset
+                  val pitch = pitchFactor.coerceIn(0.5f, 2.0f)
+                  val formant = formantShift.coerceIn(-1f, 1f)
+                  val echo = echoMix.coerceIn(0f, 0.75f)
+                  val robotHz = activePreset.robotModFreqHz
+                  val useRadio = activePreset.radioFilter
+
+                  if (abs(formant - lastFormant) > 0.01f) {
+                      updateFormantFilters(formant)
+                      lastFormant = formant
+                  }
+
+                  var sumSquares = 0.0
+                  val halfBuf = pitchBufSize * 0.5f
+
+                  for (i in 0 until count) {
+                      val input = samples[i] / 32768f
+                      pitchBuffer[writePos] = input
+
+                      // 1. Dual-tap crossfaded pitch shifter
+                      var out = if (abs(pitch - 1.0f) < 0.02f) {
+                          input
+                      } else {
+                          val offsetA = readPhase
+                          val offsetB = (readPhase + halfBuf) % pitchBufSize
+
+                          val sA = readInterpolated(writePos - offsetA)
+                          val sB = readInterpolated(writePos - offsetB)
+
+                          val norm = offsetA / pitchBufSize
+                          val weightA = 1f - abs(2f * norm - 1f)
+                          val weightB = 1f - weightA
+
+                          readPhase += (1.0f - pitch)
+                          while (readPhase < 0f) readPhase += pitchBufSize
+                          while (readPhase >= pitchBufSize) readPhase -= pitchBufSize
+
+                          sA * weightA + sB * weightB
+                      }
+                      writePos = (writePos + 1) % pitchBufSize
+
+                      // 2. Formant / vocal tract shaping (reduces chipmunk / monster artifacts)
+                      if (abs(formant) > 0.02f) {
+                          out = lowShelf.process(out)
+                          out = presencePeak.process(out)
+                      }
+
+                      // 3. Optional Robot ring modulation
+                      if (robotHz > 0f) {
+                          val carrier = sin(2.0 * PI * modPhase).toFloat()
+                          out *= (0.35f + 0.65f * carrier)
+                          modPhase += robotHz / sampleRate.toDouble()
+                          if (modPhase >= 1.0) modPhase -= 1.0
+                      }
+
+                      // 4. Optional Radio bandpass + soft saturation
+                      if (useRadio) {
+                          val hp = 0.86f * (hpPrevOut + out - hpPrevIn)
+                          hpPrevIn = out
+                          hpPrevOut = hp
+                          val lp = lpPrevOut + 0.34f * (hp - lpPrevOut)
+                          lpPrevOut = lp
+                          out = tanh((lp * 2.1f).toDouble()).toFloat() * 0.9f
+                      }
+
+                      // 5. Optional Echo
+                      if (echo > 0.01f) {
+                          val delayed = delayBuffer[delayIdx]
+                          val combined = out + delayed * echo
+                          delayBuffer[delayIdx] = (out + delayed * (echo * 0.52f)).coerceIn(-1f, 1f)
+                          delayIdx = (delayIdx + 1) % delaySize
+                          out = combined
+                      } else {
+                          delayBuffer[delayIdx] = 0f
+                          delayIdx = (delayIdx + 1) % delaySize
+                      }
+
+                      val clipped = out.coerceIn(-0.98f, 0.98f)
+                      samples[i] = (clipped * 32767f).toInt().toShort()
+                      sumSquares += (clipped * clipped)
+                  }
+
+                  return sqrt(sumSquares / count).toFloat().coerceIn(0f, 1f)
+              }
+
+              private fun updateFormantFilters(formant: Float) {
+                  // Positive formant (Male->Female): trim low chest (~220Hz), lift bright vocal tract (~2600Hz)
+                  // Negative formant (Female->Male): boost low chest (~190Hz), soften upper presence (~2300Hz)
+                  val lowGainDb = -formant * 7.5
+                  val peakGainDb = formant * 7.0
+                  val peakFreq = if (formant >= 0f) 2600.0 else 2100.0
+
+                  lowShelf.setLowShelf(sampleRate.toDouble(), 210.0, lowGainDb)
+                  presencePeak.setPeaking(sampleRate.toDouble(), peakFreq, 1.1, peakGainDb)
+              }
+
+              private fun readInterpolated(index: Float): Float {
+                  var wrapped = index % pitchBufSize
+                  if (wrapped < 0f) wrapped += pitchBufSize
+                  val idx0 = wrapped.toInt()
+                  val idx1 = (idx0 + 1) % pitchBufSize
+                  val frac = wrapped - idx0
+                  return pitchBuffer[idx0] * (1f - frac) + pitchBuffer[idx1] * frac
+              }
+
+              fun reset() {
+                  pitchBuffer.fill(0f)
+                  delayBuffer.fill(0f)
+                  writePos = 0
+                  readPhase = 0f
+                  delayIdx = 0
+                  modPhase = 0.0
+                  hpPrevIn = 0f
+                  hpPrevOut = 0f
+                  lpPrevOut = 0f
+                  lowShelf.reset()
+                  presencePeak.reset()
+                  lastFormant = Float.NaN
+              }
+
+              private class Biquad {
+                  private var b0 = 1f; private var b1 = 0f; private var b2 = 0f
+                  private var a1 = 0f; private var a2 = 0f
+                  private var x1 = 0f; private var x2 = 0f
+                  private var y1 = 0f; private var y2 = 0f
+
+                  fun setLowShelf(fs: Double, freq: Double, gainDb: Double) {
+                      val a = 10.0.pow(gainDb / 40.0)
+                      val w0 = 2.0 * PI * freq / fs
+                      val cosW = cos(w0)
+                      val sinW = sin(w0)
+                      val alpha = sinW / 2.0 * sqrt(2.0)
+                      val twoSqrtAAlpha = 2.0 * sqrt(a) * alpha
+
+                      val a0 = (a + 1) + (a - 1) * cosW + twoSqrtAAlpha
+                      b0 = ((a * ((a + 1) - (a - 1) * cosW + twoSqrtAAlpha)) / a0).toFloat()
+                      b1 = ((2 * a * ((a - 1) - (a + 1) * cosW)) / a0).toFloat()
+                      b2 = ((a * ((a + 1) - (a - 1) * cosW - twoSqrtAAlpha)) / a0).toFloat()
+                      a1 = ((-2 * ((a - 1) + (a + 1) * cosW)) / a0).toFloat()
+                      a2 = (((a + 1) + (a - 1) * cosW - twoSqrtAAlpha) / a0).toFloat()
+                  }
+
+                  fun setPeaking(fs: Double, freq: Double, q: Double, gainDb: Double) {
+                      val a = 10.0.pow(gainDb / 40.0)
+                      val w0 = 2.0 * PI * freq / fs
+                      val cosW = cos(w0)
+                      val sinW = sin(w0)
+                      val alpha = sinW / (2.0 * q)
+
+                      val a0 = 1.0 + alpha / a
+                      b0 = ((1.0 + alpha * a) / a0).toFloat()
+                      b1 = ((-2.0 * cosW) / a0).toFloat()
+                      b2 = ((1.0 - alpha * a) / a0).toFloat()
+                      a1 = ((-2.0 * cosW) / a0).toFloat()
+                      a2 = ((1.0 - alpha / a) / a0).toFloat()
+                  }
+
+                  fun process(x: Float): Float {
+                      val y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+                      x2 = x1; x1 = x
+                      y2 = y1; y1 = y
+                      return y
+                  }
+
+                  fun reset() {
+                      x1 = 0f; x2 = 0f; y1 = 0f; y2 = 0f
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/incallvoicechanger/audio/VoiceChangerEngine.kt
+          package com.example.incallvoicechanger.audio
+
+          import android.annotation.SuppressLint
+          import android.media.AudioAttributes
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.AudioTrack
+          import android.media.MediaRecorder
+          import android.os.Process
+          import kotlinx.coroutines.flow.MutableStateFlow
+          import kotlinx.coroutines.flow.StateFlow
+          import kotlinx.coroutines.flow.asStateFlow
+          import java.util.concurrent.atomic.AtomicBoolean
+
+          object VoiceChangerEngine {
+
+              private const val SAMPLE_RATE = 44100
+              private val processor = VoiceProcessor(SAMPLE_RATE)
+
+              private val running = AtomicBoolean(false)
+              private var audioThread: Thread? = null
+
+              private val _isRunning = MutableStateFlow(false)
+              val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+              private val _audioLevel = MutableStateFlow(0f)
+              val audioLevel: StateFlow<Float> = _audioLevel.asStateFlow()
+
+              private val _selectedPreset = MutableStateFlow(VoicePreset.MALE_TO_FEMALE)
+              val selectedPreset: StateFlow<VoicePreset> = _selectedPreset.asStateFlow()
+
+              private val _pitchFactor = MutableStateFlow(VoicePreset.MALE_TO_FEMALE.defaultPitch)
+              val pitchFactor: StateFlow<Float> = _pitchFactor.asStateFlow()
+
+              private val _formantShift = MutableStateFlow(VoicePreset.MALE_TO_FEMALE.defaultFormant)
+              val formantShift: StateFlow<Float> = _formantShift.asStateFlow()
+
+              private val _echoMix = MutableStateFlow(0.0f)
+              val echoMix: StateFlow<Float> = _echoMix.asStateFlow()
+
+              private val _errorMessage = MutableStateFlow<String?>(null)
+              val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
+
+              init {
+                  selectPreset(VoicePreset.MALE_TO_FEMALE)
+              }
+
+              fun selectPreset(preset: VoicePreset) {
+                  _selectedPreset.value = preset
+                  _pitchFactor.value = preset.defaultPitch
+                  _formantShift.value = preset.defaultFormant
+                  _echoMix.value = preset.defaultEcho
+                  processor.preset = preset
+                  processor.pitchFactor = preset.defaultPitch
+                  processor.formantShift = preset.defaultFormant
+                  processor.echoMix = preset.defaultEcho
+              }
+
+              fun setPitch(value: Float) {
+                  val clamped = value.coerceIn(0.5f, 2.0f)
+                  _pitchFactor.value = clamped
+                  processor.pitchFactor = clamped
+              }
+
+              fun setFormant(value: Float) {
+                  val clamped = value.coerceIn(-1.0f, 1.0f)
+                  _formantShift.value = clamped
+                  processor.formantShift = clamped
+              }
+
+              fun setEcho(value: Float) {
+                  val clamped = value.coerceIn(0f, 0.75f)
+                  _echoMix.value = clamped
+                  processor.echoMix = clamped
+              }
+
+              /** Hook for VoIP / WebRTC capture frames (PCM16 mono). */
+              fun processVoipFrame(samples: ShortArray, count: Int): Float =
+                  processor.processInPlace(samples, count)
+
+              @SuppressLint("MissingPermission")
+              fun start() {
+                  if (!running.compareAndSet(false, true)) return
+                  _errorMessage.value = null
+                  processor.reset()
+
+                  audioThread = Thread({
+                      Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+
+                      val minRecordBuf = AudioRecord.getMinBufferSize(
+                          SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+                      )
+                      val minTrackBuf = AudioTrack.getMinBufferSize(
+                          SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
+                      )
+
+                      if (minRecordBuf <= 0 || minTrackBuf <= 0) {
+                          _errorMessage.value = "Audio hardware does not support 44.1 kHz PCM16 mono."
+                          stopInternal()
+                          return@Thread
+                      }
+
+                      val frameSize = 512
+                      val recorder = AudioRecord(
+                          MediaRecorder.AudioSource.MIC,
+                          SAMPLE_RATE,
+                          AudioFormat.CHANNEL_IN_MONO,
+                          AudioFormat.ENCODING_PCM_16BIT,
+                          maxOf(minRecordBuf * 2, frameSize * 4)
+                      )
+
+                      val track = AudioTrack.Builder()
+                          .setAudioAttributes(
+                              AudioAttributes.Builder()
+                                  .setUsage(AudioAttributes.USAGE_MEDIA)
+                                  .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                  .build()
+                          )
+                          .setAudioFormat(
+                              AudioFormat.Builder()
+                                  .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                  .setSampleRate(SAMPLE_RATE)
+                                  .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                  .build()
+                          )
+                          .setBufferSizeInBytes(maxOf(minTrackBuf * 2, frameSize * 4))
+                          .setTransferMode(AudioTrack.MODE_STREAM)
+                          .build()
+
+                      if (recorder.state != AudioRecord.STATE_INITIALIZED ||
+                          track.state != AudioTrack.STATE_INITIALIZED
+                      ) {
+                          _errorMessage.value = "Could not initialize microphone or audio output."
+                          runCatching { recorder.release() }
+                          runCatching { track.release() }
+                          stopInternal()
+                          return@Thread
+                      }
+
+                      val buffer = ShortArray(frameSize)
+                      try {
+                          recorder.startRecording()
+                          track.play()
+                          _isRunning.value = true
+
+                          while (running.get()) {
+                              val read = recorder.read(buffer, 0, buffer.size)
+                              if (read > 0) {
+                                  val rms = processor.processInPlace(buffer, read)
+                                  _audioLevel.value = rms
+                                  track.write(buffer, 0, read)
+                              }
+                          }
+                      } catch (e: Exception) {
+                          _errorMessage.value = e.message ?: "Audio processing error."
+                      } finally {
+                          runCatching { recorder.stop() }
+                          runCatching { recorder.release() }
+                          runCatching { track.stop() }
+                          runCatching { track.release() }
+                          stopInternal()
+                      }
+                  }, "VoiceChangerAudioThread").also { it.start() }
+              }
+
+              fun stop() {
+                  running.set(false)
+                  audioThread?.join(500)
+                  audioThread = null
+                  stopInternal()
+              }
+
+              private fun stopInternal() {
+                  running.set(false)
+                  _isRunning.value = false
+                  _audioLevel.value = 0f
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/incallvoicechanger/MainActivity.kt
+          package com.example.incallvoicechanger
+
+          import android.Manifest
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.BorderStroke
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Box
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.PaddingValues
+          import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.Spacer
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.height
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.layout.size
+          import androidx.compose.foundation.lazy.grid.GridCells
+          import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+          import androidx.compose.foundation.lazy.grid.items
+          import androidx.compose.foundation.shape.CircleShape
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.filled.Info
+          import androidx.compose.material.icons.filled.Mic
+          import androidx.compose.material.icons.filled.Stop
+          import androidx.compose.material3.Button
+          import androidx.compose.material3.ButtonDefaults
+          import androidx.compose.material3.Card
+          import androidx.compose.material3.CardDefaults
+          import androidx.compose.material3.Icon
+          import androidx.compose.material3.LinearProgressIndicator
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.Slider
+          import androidx.compose.material3.SliderDefaults
+          import androidx.compose.material3.Surface
+          import androidx.compose.material3.Text
+          import androidx.compose.material3.darkColorScheme
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.collectAsState
+          import androidx.compose.runtime.getValue
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.core.content.ContextCompat
+          import com.example.incallvoicechanger.audio.VoiceChangerEngine
+          import com.example.incallvoicechanger.audio.VoicePreset
+          import com.example.incallvoicechanger.service.VoiceChangerService
+          import kotlin.math.roundToInt
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContent {
+                      val colors = darkColorScheme(
+                          primary = Color(0xFF4F8CFF),
+                          onPrimary = Color.White,
+                          background = Color(0xFF0E1117),
+                          surface = Color(0xFF161B22),
+                          surfaceVariant = Color(0xFF21262D),
+                          onBackground = Color(0xFFE6EDF3),
+                          onSurface = Color(0xFFE6EDF3),
+                          onSurfaceVariant = Color(0xFF8B949E)
+                      )
+                      MaterialTheme(colorScheme = colors) {
+                          Surface(
+                              modifier = Modifier.fillMaxSize(),
+                              color = MaterialTheme.colorScheme.background
+                          ) {
+                              VoiceChangerScreen()
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun VoiceChangerScreen() {
+              val context = LocalContext.current
+              val isRunning by VoiceChangerEngine.isRunning.collectAsState()
+              val audioLevel by VoiceChangerEngine.audioLevel.collectAsState()
+              val selectedPreset by VoiceChangerEngine.selectedPreset.collectAsState()
+              val pitch by VoiceChangerEngine.pitchFactor.collectAsState()
+              val formant by VoiceChangerEngine.formantShift.collectAsState()
+              val echo by VoiceChangerEngine.echoMix.collectAsState()
+              val errorMsg by VoiceChangerEngine.errorMessage.collectAsState()
+
+              val permissionLauncher = rememberLauncherForActivityResult(
+                  ActivityResultContracts.RequestMultiplePermissions()
+              ) { grants ->
+                  if (grants[Manifest.permission.RECORD_AUDIO] == true) {
+                      VoiceChangerService.startService(context)
+                  }
+              }
+
+              fun toggleEngine() {
+                  if (isRunning) {
+                      VoiceChangerService.stopService(context)
+                      return
+                  }
+                  val micOk = ContextCompat.checkSelfPermission(
+                      context, Manifest.permission.RECORD_AUDIO
+                  ) == PackageManager.PERMISSION_GRANTED
+                  val needed = buildList {
+                      if (!micOk) add(Manifest.permission.RECORD_AUDIO)
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                          val notifOk = ContextCompat.checkSelfPermission(
+                              context, Manifest.permission.POST_NOTIFICATIONS
+                          ) == PackageManager.PERMISSION_GRANTED
+                          if (!notifOk) add(Manifest.permission.POST_NOTIFICATIONS)
+                      }
+                  }
+                  if (needed.isEmpty()) VoiceChangerService.startService(context)
+                  else permissionLauncher.launch(needed.toTypedArray())
+              }
+
+              Column(
+                  modifier = Modifier
+                      .fillMaxSize()
+                      .padding(horizontal = 20.dp, vertical = 16.dp),
+                  verticalArrangement = Arrangement.spacedBy(12.dp)
+              ) {
+                  Column {
+                      Text(
+                          text = "InCall Voice Changer",
+                          style = MaterialTheme.typography.headlineSmall,
+                          fontWeight = FontWeight.Bold
+                      )
+                      Text(
+                          text = if (isRunning) "Active • ${selectedPreset.label}" else "Male ↔ Female real-time voice changer",
+                          style = MaterialTheme.typography.bodyMedium,
+                          color = MaterialTheme.colorScheme.onSurfaceVariant
+                      )
+                  }
+
+                  Card(
+                      colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                      shape = RoundedCornerShape(18.dp),
+                      modifier = Modifier.fillMaxWidth()
+                  ) {
+                      Row(
+                          modifier = Modifier.fillMaxWidth().padding(14.dp),
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.SpaceBetween
+                      ) {
+                          Row(
+                              verticalAlignment = Alignment.CenterVertically,
+                              horizontalArrangement = Arrangement.spacedBy(12.dp),
+                              modifier = Modifier.weight(1f)
+                          ) {
+                              Box(
+                                  modifier = Modifier
+                                      .size(42.dp)
+                                      .clip(CircleShape)
+                                      .background(if (isRunning) Color(0xFF1F6FEB) else MaterialTheme.colorScheme.surfaceVariant),
+                                  contentAlignment = Alignment.Center
+                              ) {
+                                  Icon(imageVector = Icons.Default.Mic, contentDescription = null, tint = Color.White)
+                              }
+                              Column(modifier = Modifier.fillMaxWidth(0.9f)) {
+                                  Text(
+                                      text = if (isRunning) "Engine Running" else "Ready",
+                                      style = MaterialTheme.typography.titleMedium,
+                                      fontWeight = FontWeight.SemiBold
+                                  )
+                                  Spacer(modifier = Modifier.height(6.dp))
+                                  LinearProgressIndicator(
+                                      progress = { (audioLevel * 2.2f).coerceIn(0f, 1f) },
+                                      modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                                      color = if (isRunning) Color(0xFF3FB950) else Color(0xFF484F58),
+                                      trackColor = MaterialTheme.colorScheme.surfaceVariant
+                                  )
+                              }
+                          }
+                          Button(
+                              onClick = { toggleEngine() },
+                              colors = ButtonDefaults.buttonColors(
+                                  containerColor = if (isRunning) Color(0xFFDA3633) else MaterialTheme.colorScheme.primary
+                              ),
+                              shape = RoundedCornerShape(12.dp),
+                              contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
+                          ) {
+                              Icon(
+                                  imageVector = if (isRunning) Icons.Default.Stop else Icons.Default.Mic,
+                                  contentDescription = null,
+                                  modifier = Modifier.size(18.dp)
+                              )
+                              Spacer(modifier = Modifier.size(6.dp))
+                              Text(if (isRunning) "Stop" else "Start")
+                          }
+                      }
+                  }
+
+                  if (errorMsg != null) {
+                      Text(text = errorMsg ?: "", color = Color(0xFFFF7B72), style = MaterialTheme.typography.bodySmall)
+                  }
+
+                  Text(text = "Voice Presets", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+
+                  LazyVerticalGrid(
+                      columns = GridCells.Fixed(2),
+                      horizontalArrangement = Arrangement.spacedBy(10.dp),
+                      verticalArrangement = Arrangement.spacedBy(10.dp),
+                      modifier = Modifier.weight(1f)
+                  ) {
+                      items(VoicePreset.entries) { preset ->
+                          val active = preset == selectedPreset
+                          Card(
+                              modifier = Modifier.fillMaxWidth().clickable { VoiceChangerEngine.selectPreset(preset) },
+                              shape = RoundedCornerShape(14.dp),
+                              colors = CardDefaults.cardColors(
+                                  containerColor = if (active) Color(0xFF1A2B4C) else MaterialTheme.colorScheme.surface
+                              ),
+                              border = if (active) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null
+                          ) {
+                              Column(modifier = Modifier.padding(12.dp)) {
+                                  Text(
+                                      text = preset.label,
+                                      style = MaterialTheme.typography.titleSmall,
+                                      fontWeight = FontWeight.Bold,
+                                      color = if (active) Color.White else MaterialTheme.colorScheme.onSurface
+                                  )
+                                  Spacer(modifier = Modifier.height(2.dp))
+                                  Text(
+                                      text = preset.subtitle,
+                                      style = MaterialTheme.typography.bodySmall,
+                                      color = MaterialTheme.colorScheme.onSurfaceVariant
+                                  )
+                              }
+                          }
+                      }
+                  }
+
+                  Card(
+                      colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                      shape = RoundedCornerShape(16.dp),
+                      modifier = Modifier.fillMaxWidth()
+                  ) {
+                      Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                              Text("Pitch Shift", style = MaterialTheme.typography.labelLarge)
+                              Text("${(pitch * 100).roundToInt()}%", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                          }
+                          Slider(
+                              value = pitch,
+                              onValueChange = { VoiceChangerEngine.setPitch(it) },
+                              valueRange = 0.5f..2.0f,
+                              colors = SliderDefaults.colors(thumbColor = MaterialTheme.colorScheme.primary, activeTrackColor = MaterialTheme.colorScheme.primary)
+                          )
+
+                          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                              Text("Formant / Tone", style = MaterialTheme.typography.labelLarge)
+                              val toneLabel = when {
+                                  formant > 0.08f -> "Bright +${(formant * 100).roundToInt()}%"
+                                  formant < -0.08f -> "Deep ${(formant * 100).roundToInt()}%"
+                                  else -> "Neutral"
+                              }
+                              Text(toneLabel, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                          }
+                          Slider(
+                              value = formant,
+                              onValueChange = { VoiceChangerEngine.setFormant(it) },
+                              valueRange = -1.0f..1.0f,
+                              colors = SliderDefaults.colors(thumbColor = MaterialTheme.colorScheme.primary, activeTrackColor = MaterialTheme.colorScheme.primary)
+                          )
+
+                          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                              Text("Echo Mix", style = MaterialTheme.typography.labelLarge)
+                              Text("${(echo * 100).roundToInt()}%", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                          }
+                          Slider(
+                              value = echo,
+                              onValueChange = { VoiceChangerEngine.setEcho(it) },
+                              valueRange = 0f..0.75f,
+                              colors = SliderDefaults.colors(thumbColor = MaterialTheme.colorScheme.primary, activeTrackColor = MaterialTheme.colorScheme.primary)
+                          )
+                      }
+                  }
+
+                  Card(
+                      colors = CardDefaults.cardColors(containerColor = Color(0xFF1F242C)),
+                      shape = RoundedCornerShape(12.dp),
+                      modifier = Modifier.fillMaxWidth()
+                  ) {
+                      Row(modifier = Modifier.padding(10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
+                          Icon(imageVector = Icons.Default.Info, contentDescription = null, tint = Color(0xFFD29922), modifier = Modifier.size(16.dp))
+                          Text(
+                              text = "Android blocks injection into SIM/cellular calls. Test live with headphones, or call VoiceChangerEngine.processVoipFrame() inside your VoIP/WebRTC app.",
+                              style = MaterialTheme.typography.bodySmall,
+                              color = MaterialTheme.colorScheme.onSurfaceVariant
+                          )
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: InCallVoiceChanger-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
